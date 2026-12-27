@@ -1,0 +1,5 @@
+telethon
+rich
+cryptography
+python-socks
+PySocks
