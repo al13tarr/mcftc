@@ -1,0 +1,10 @@
+# Secrets and local state - never commit these
+mcfc_data/*
+!mcfc_data/.gitkeep
+*.enc
+key.key
+.env
+__pycache__/
+*.local-backup
+*.conflict-*
+.mcftc.lock
