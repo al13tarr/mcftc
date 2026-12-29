@@ -326,7 +326,10 @@ forces an immediate exit.
 channels checked / OK / with problems, messages checked, audio
 found, sent, duplicates skipped (with links), incomplete messages,
 and problem channels with reasons. Problem channels are also
-reported to bot admins automatically.
+reported to bot admins automatically. The full log of every run is
+saved on the device in `mcfc_data/logs/` (the newest 30 are kept),
+the bot sends it as a file after each run, and `/log` sends the
+latest one again — useful when the host console history is short.
 
 ## Telegram bot: setup and commands
 
@@ -338,6 +341,7 @@ Once you are an admin, these commands work:
 | `/start` | Welcome guide |
 | `/help` | Command list |
 | `/status` | Status, channels, target, offsets, last run report |
+| `/log` | Send the latest full run log file |
 | `/run test` | Test run to the test channel, offsets untouched |
 | `/run confirm` | Main run to your channel |
 | `/dryrun` | Scan only, send nothing |
@@ -530,7 +534,17 @@ collection continues exactly where it stopped.
 last processed message. A channel with no offset sends its last 10
 messages; after that, only newer messages are collected. The offset
 is saved after every processed message, so a crash or power cut
-loses at most the message that was in flight.
+loses at most the message that was in flight. Offsets only ever move
+forward, and state files are written atomically, so a restart
+mid-write cannot truncate them. As a safety guard, if a channel's
+offset is abnormally far behind (more than 300 messages) **and** the
+backlog starts more than 7 days ago — the sign of a regressed or
+hand-edited offset — only its last 10 messages are processed
+instead of resending the whole history, and the report says so.
+Normal backlogs are never touched. A message that can never be
+forwarded (protected channel) is skipped so the channel is not
+blocked on it forever, and a long Telegram flood wait ends the run
+gracefully, leaving the remaining channels for the next run.
 
 **Duplicates.** Each sent song is fingerprinted by exact file size +
 exact duration and kept in a rolling index (7 days by default). A
@@ -542,8 +556,9 @@ sent.
 
 **State sync.** With a state group configured, a main run pulls the
 newest state files before collecting and pushes the updated files at
-the end. Offsets are merged by keeping the largest value per
-channel. You can also edit a state file by hand and upload it to
+the end. Offsets and the duplicate index are merged by keeping the
+largest value per channel, on pull as well as on push, so a stale
+copy can never move an offset backwards. You can also edit a state file by hand and upload it to
 the group with the exact same filename — the newest copy wins, no
 caption needed. Test and dry runs pull but never push.
 
@@ -565,6 +580,7 @@ mcfc_data/
     caption_template.txt
     sent_index.txt
     settings.json
+  logs/             # full run logs, this device only (newest 30)
 ```
 
 - `essential/` must exist on every device that runs MCFTC. Back it

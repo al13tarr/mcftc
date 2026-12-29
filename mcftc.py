@@ -23,7 +23,7 @@ are NEVER uploaded to the Telegram state group.
 import os, sys, subprocess, asyncio, argparse, hashlib, html, io, json, re, signal, socket, threading, time
 import uuid
 import urllib.request, urllib.error
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HELP_TEXT = """MCFTC - Music Collector from Telegram Channel
@@ -159,6 +159,25 @@ TEST_TARGET = os.environ.get("MCFTC_TEST_TARGET", "mcftctest").strip().lstrip("@
 
 console = Console()
 
+# Safety guard: a channel whose offset is abnormally far behind AND whose
+# backlog starts more than 7 days ago is treated as a regressed/corrupt
+# offset: only its last 10 messages are processed instead of resending
+# the whole history. Normal backlogs (even a missed day, ~200) are untouched.
+BACKLOG_GUARD_MESSAGES = 300
+BACKLOG_GUARD_DAYS = 7
+
+def _atomic_write_bytes(path: Path, data: bytes):
+    """Write via a temp file + os.replace so a crash/restart mid-write can
+    never leave a truncated state file behind."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "wb") as f:
+        f.write(data); f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+def _atomic_write_text(path: Path, text: str):
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
 def _fernet():
     if not KEY_FILE.exists():
         KEY_FILE.write_bytes(Fernet.generate_key())
@@ -216,13 +235,13 @@ def _load_channels() -> list[str]:
     return out
 
 def _save_channels(channels: list[str]):
-    CHANNELS_FILE.write_text("\n".join(channels), encoding="utf-8")
+    _atomic_write_text(CHANNELS_FILE, "\n".join(channels))
 
 def _load_target() -> str:
     return TARGET_FILE.read_text(encoding="utf-8").strip() if TARGET_FILE.exists() else ""
 
 def _save_target(target: str):
-    TARGET_FILE.write_text(target.strip(), encoding="utf-8")
+    _atomic_write_text(TARGET_FILE, target.strip())
     # The cached peer belongs to the OLD target. Keeping it made runs send
     # to the previous channel even after the target name was changed.
     (BACKUP_DIR / "target_peer.txt").unlink(missing_ok=True)
@@ -235,7 +254,7 @@ def _load_caption_template() -> str:
     return template or "{time}\n<a href=\"{link}\">{channel}</a>\n{custom}"
 
 def _save_caption_template(template: str):
-    CAPTION_FILE.write_text(template.strip(), encoding="utf-8")
+    _atomic_write_text(CAPTION_FILE, template.strip())
 
 def _load_proxy() -> dict | None:
     if not PROXY_FILE.exists():
@@ -264,7 +283,12 @@ def _load_offsets() -> dict[str, int]:
     return off
 
 def _save_offsets(off: dict[str, int]):
-    OFFSETS_FILE.write_text("\n".join(f"{k}={v}" for k, v in off.items()), encoding="utf-8")
+    # Offsets only ever move forward: merge with what is already on disk so
+    # a stale in-memory copy can never regress a channel.
+    merged = _load_offsets()
+    for k, v in off.items():
+        merged[k] = max(merged.get(k, 0), int(v))
+    _atomic_write_text(OFFSETS_FILE, "\n".join(f"{k}={v}" for k, v in merged.items()))
 
 def _load_source_peers() -> dict[str, tuple[int, int]]:
     if not PEERS_FILE.exists(): return {}
@@ -280,14 +304,14 @@ def _load_source_peers() -> dict[str, tuple[int, int]]:
     return m
 
 def _save_source_peers(mapping: dict[str, tuple[int, int]]):
-    PEERS_FILE.write_text("\n".join(f"{k}={v[0]}:{v[1]}" for k, v in mapping.items()), encoding="utf-8")
+    _atomic_write_text(PEERS_FILE, "\n".join(f"{k}={v[0]}:{v[1]}" for k, v in mapping.items()))
 
 def is_private_link(s: str) -> bool:
     return s.startswith("https://t.me/+")
 
 def show_menu():
     title = "[bold magenta]Music Collector from Telegram Channel[/bold magenta]"
-    footer = "[dim]Creator => Telegram: @AL13TAR | Instagram: @Ali.Mahmmudii | Github: al13tarr[/dim]"
+    footer = "[dim]Creator => Telegram: @AL13TAR | Instagram: @Ali_Mahmmudi[/dim]"
     dedupe = _dedupe_days() if "_dedupe_days" in globals() else 7
     dedupe_text = "off" if dedupe == 0 else f"{dedupe:g} days"
     menu = f"""
@@ -460,7 +484,7 @@ def _load_local_config() -> dict:
     return {}
 
 def _save_local_config(cfg: dict):
-    LOCAL_CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(LOCAL_CONFIG_FILE, json.dumps(cfg, ensure_ascii=False, indent=2))
 
 def get_state_chat(explicit: str | None = None) -> str:
     if explicit:
@@ -655,8 +679,7 @@ def _load_settings() -> dict:
     return {}
 
 def _save_settings(settings: dict):
-    SETTINGS_FILE.write_text(json.dumps(settings, ensure_ascii=False, indent=2),
-                             encoding="utf-8")
+    _atomic_write_text(SETTINGS_FILE, json.dumps(settings, ensure_ascii=False, indent=2))
 
 def _dedupe_days() -> float:
     env = os.environ.get("MCFTC_DEDUPE_DAYS", "").strip()
@@ -718,7 +741,7 @@ def _save_sent_index(index: dict[str, int]):
     cutoff = time.time() - days * 86400 if days > 0 else 0
     lines = [f"{ts} {fp}" for fp, ts in sorted(index.items(), key=lambda kv: kv[1])
              if ts >= cutoff]
-    SENT_INDEX_FILE.write_text("\n".join(lines), encoding="utf-8")
+    _atomic_write_text(SENT_INDEX_FILE, "\n".join(lines))
 
 def _merge_sent_index_text(local_text: str, remote_text: str) -> str:
     merged = _parse_sent_index(remote_text)
@@ -861,6 +884,20 @@ async def pull_state(client, state_chat: str) -> dict:
             continue
         local_path = BACKUP_DIR / name
         local_hash = _sha256(local_path.read_bytes()) if local_path.exists() else None
+        if name in ("last_offsets.txt", "sent_index.txt") and local_path.exists():
+            # Never let a pull regress offsets/index: keep the max of both.
+            merge_fn = (_merge_offsets_text if name == "last_offsets.txt"
+                        else _merge_sent_index_text)
+            merged = merge_fn(local_path.read_text(encoding="utf-8", errors="ignore"),
+                              data.decode("utf-8", "ignore")).encode("utf-8")
+            if merged == data and local_hash == remote_hash:
+                unchanged.append(name); continue
+            if merged != local_path.read_bytes():
+                _atomic_write_bytes(local_path, merged)
+                pulled.append(name)
+            if merged != data:
+                kept_local.append(name)  # merged is ahead; push uploads it
+            continue
         if local_hash == remote_hash:
             unchanged.append(name); continue
         base_hash = (last_synced.get(name) or {}).get("sha256")
@@ -872,7 +909,7 @@ async def pull_state(client, state_chat: str) -> dict:
             (BACKUP_DIR / f"{name}.local-backup").write_bytes(local_path.read_bytes())
             if local_hash != base_hash:
                 overwritten.append(name)  # local had unsynced edits; kept in .local-backup
-        local_path.write_bytes(data)
+        _atomic_write_bytes(local_path, data)
         pulled.append(name)
     snapshot = {k: {"msg_id": v["msg_id"], "sha256": v["sha256"]} for k, v in remote.items()}
     # Do not record kept-local files as synced: their local hash differs and
@@ -910,7 +947,7 @@ async def push_state(client, state_chat: str, base_snapshot: dict | None = None)
                     merged = merge_fn(data.decode("utf-8", "ignore"),
                                       remote_data.decode("utf-8", "ignore"))
                     data = merged.encode("utf-8")
-                    local_path.write_bytes(data)
+                    _atomic_write_bytes(local_path, data)
                     local_hash = _sha256(data)
                     if local_hash == remote_info["sha256"]:
                         skipped.append(name); continue
@@ -961,6 +998,11 @@ async def sync_state(action: str, state_chat: str) -> dict:
 # ---------------------------------------------------------------------------
 # Collector
 # ---------------------------------------------------------------------------
+class FloodWaitTooLong(RuntimeError):
+    def __init__(self, seconds):
+        super().__init__(f"Flood wait {seconds}s")
+        self.seconds = seconds
+
 async def _send_with_flood_retry(client, target, media, caption):
     try:
         await client.send_file(target, media, caption=caption, parse_mode="html")
@@ -972,6 +1014,7 @@ async def _send_with_flood_retry(client, target, media, caption):
                 await asyncio.sleep(wait + 1)
                 await client.send_file(target, media, caption=caption, parse_mode="html")
                 return
+            raise FloodWaitTooLong(wait) from e
         raise
 
 async def _run_collector_impl(target_override: str | None = None, dry_run: bool = False,
@@ -987,7 +1030,8 @@ async def _run_collector_impl(target_override: str | None = None, dry_run: bool 
              "started_at": int(time.time()), "channels": 0,
              "messages_checked": 0, "audio_found": 0,
              "incomplete_channels": [], "problem_channels": [],
-             "duplicates_detail": [], "stopped": False}
+             "duplicates_detail": [], "stopped": False, "reset_channels": [],
+             "protected_skipped": 0, "flood_wait": 0}
     client, err = _make_client()
     if client is None:
         raise RuntimeError(err)
@@ -1056,7 +1100,7 @@ async def _run_collector_impl(target_override: str | None = None, dry_run: bool 
                 f"Target mismatch: config says {target!r} but it resolved to "
                 f"@{actual}. Run aborted, nothing sent.")
         if not target_override:
-            target_peer_file.write_text(f"{target_id}:{target_hash}")
+            _atomic_write_text(target_peer_file, f"{target_id}:{target_hash}")
         console.print(f"[bold]Sending to: {target}"
                       f"{' (@' + actual + ')' if actual else ''} id={target_id}"
                       f"{' [TEST RUN]' if target_override else ''}[/bold]")
@@ -1148,9 +1192,27 @@ async def _run_collector_impl(target_override: str | None = None, dry_run: bool 
             stats["ok_channels"] += 1
             last_processed_id = offset_id
             channel_failed = False
+            reset_to_last10 = False
+            if offset_id and last_id - offset_id > BACKLOG_GUARD_MESSAGES:
+                # Abnormal backlog: only reset when it also starts more
+                # than 7 days ago (regressed offset), never for a merely
+                # busy recent channel.
+                first_backlog = None
+                async for m in client.iter_messages(entity, reverse=True,
+                                                    offset_id=offset_id, limit=1):
+                    first_backlog = m
+                    break
+                first_date = getattr(first_backlog, "date", None)
+                if first_date and first_date < datetime.now(timezone.utc) - timedelta(days=BACKLOG_GUARD_DAYS):
+                    reset_to_last10 = True
+                    detail = (f"{ch}: offset {offset_id} is {last_id - offset_id} messages "
+                              f"behind and starts {first_date:%Y-%m-%d}; "
+                              f"processing only the last 10 messages")
+                    stats["reset_channels"].append(detail)
+                    console.print(f"  [yellow]Backlog guard: {detail}[/yellow]")
 
             async def _channel_messages():
-                if offset_id == 0:
+                if offset_id == 0 or reset_to_last10:
                     for m in reversed(await client.get_messages(entity, limit=10)):
                         yield m
                 else:
@@ -1211,7 +1273,21 @@ async def _run_collector_impl(target_override: str | None = None, dry_run: bool 
                             console.print(f"  [green]-> forwarded: {msg.id}[/green]")
                             await asyncio.sleep(_RATE_SLEEP)
                         except Exception as e:
+                            if "ChatForwardsRestrictedError" in type(e).__name__ or \
+                                    "protected chat" in str(e):
+                                # Permanent: this message can never be
+                                # forwarded. Skip it so the channel is not
+                                # blocked on it forever.
+                                stats["protected_skipped"] += 1
+                                console.print(f"  [yellow]protected message skipped: {msg.id}[/yellow]")
+                                last_processed_id = msg.id
+                                if advance_offsets and not dry_run:
+                                    offsets[ch] = max(offsets.get(ch, 0), last_processed_id)
+                                    _save_offsets(offsets)
+                                continue
                             stats["send_failures"] += 1
+                            if isinstance(e, FloodWaitTooLong):
+                                stats["flood_wait"] = e.seconds
                             channel_failed = True
                             if ch not in stats["incomplete_channels"]:
                                 stats["incomplete_channels"].append(ch)
@@ -1226,7 +1302,7 @@ async def _run_collector_impl(target_override: str | None = None, dry_run: bool 
                             break
                 last_processed_id = msg.id
                 if advance_offsets and not dry_run:
-                    offsets[ch] = last_processed_id
+                    offsets[ch] = max(offsets.get(ch, 0), last_processed_id)
                     _save_offsets(offsets)
                 if max_send and (stats["sent"] + stats["would_send"]) >= max_send:
                     stats["capped"] = True
@@ -1236,11 +1312,15 @@ async def _run_collector_impl(target_override: str | None = None, dry_run: bool 
                     break
 
             if advance_offsets and not dry_run:
-                offsets[ch] = last_processed_id if channel_failed else last_id
+                offsets[ch] = max(offsets.get(ch, 0), last_processed_id if channel_failed else last_id)
                 _save_offsets(offsets)
             if stats["capped"]:
                 console.print(f"[yellow]Reached max-send cap ({max_send}); "
                               f"remaining messages stay for the next run.[/yellow]")
+                break
+            if stats.get("flood_wait"):
+                console.print(f"[yellow]Flood wait {stats['flood_wait']}s: ending run "
+                              f"gracefully; remaining channels stay for the next run.[/yellow]")
                 break
             if stats["stopped"]:
                 break
@@ -1756,6 +1836,14 @@ def _format_run_report(stats: dict) -> str:
         lines.extend(f"• {e}" for e in errors[:30])
         if len(errors) > 30:
             lines.append(f"… and {len(errors) - 30} more")
+    if stats.get("reset_channels"):
+        lines.append("⚠️ backlog guard (offset too old, last 10 only):")
+        lines += [f"• {d}" for d in stats["reset_channels"]]
+    if stats.get("protected_skipped"):
+        lines.append(f"protected messages skipped: {stats['protected_skipped']}")
+    if stats.get("flood_wait"):
+        lines.append(f"⏳ flood wait {stats['flood_wait']}s: run ended early, "
+                     f"remaining channels stay for the next run")
     dup_detail = stats.get("duplicates_detail") or []
     if dup_detail:
         lines.append(f"🔁 duplicates skipped ({len(dup_detail)}):")
