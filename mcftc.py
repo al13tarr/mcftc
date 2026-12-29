@@ -147,6 +147,7 @@ CAPTION_FILE   = BACKUP_DIR / "caption_template.txt"
 SENT_INDEX_FILE = BACKUP_DIR / "sent_index.txt"  # rolling duplicate index (default 7 days)
 SETTINGS_FILE = BACKUP_DIR / "settings.json"     # shared settings (synced via state group)
 LOCK_FILE      = BACKUP_DIR / ".mcftc.lock"
+LOG_DIR        = CFG / "logs"  # full run logs, this device only, never synced
 STOP_FILE      = BACKUP_DIR / "STOP"  # create this file to stop a running collector gracefully
 # Files shared through the Telegram state group (kept locally in backup/).
 # Deliberately EXCLUDES essential/ secrets (session, api creds, key, proxy).
@@ -157,7 +158,56 @@ STATE_MARKER = "MCFTC_STATE_V1"
 # Test channel for safe runs; override with MCFTC_TEST_TARGET=<your_test_channel>
 TEST_TARGET = os.environ.get("MCFTC_TEST_TARGET", "mcftctest").strip().lstrip("@") or "mcftctest"
 
-console = Console()
+class _MCFTCConsole(Console):
+    """Console that also mirrors plain text into the current run log file,
+    so the full log survives even when the host console history is short."""
+    log_file = None
+    def print(self, *objects, **kwargs):
+        super().print(*objects, **kwargs)
+        if self.log_file:
+            try:
+                try:
+                    from rich.text import Text
+                except Exception:
+                    Text = None
+                parts = []
+                for o in objects:
+                    if isinstance(o, str):
+                        if Text is not None:
+                            try: parts.append(Text.from_markup(o).plain); continue
+                            except Exception: pass
+                        parts.append(re.sub(r"\[[^\]]*\]", "", o))
+                    else:
+                        parts.append(str(o))
+                self.log_file.write(" ".join(parts) + "\n")
+                self.log_file.flush()
+            except Exception:
+                pass
+
+console = _MCFTCConsole()
+
+def _start_run_log() -> Path:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    # Keep only the newest 30 run logs so disk use stays tiny.
+    logs = sorted(LOG_DIR.glob("run-*.log"), key=lambda f: f.stat().st_mtime)
+    for old in logs[:-29]:
+        try: old.unlink()
+        except OSError: pass
+    path = LOG_DIR / time.strftime("run-%Y%m%d-%H%M%S.log")
+    console.log_file = open(path, "a", encoding="utf-8")
+    console.print(f"[dim]Run log: {path}[/dim]")
+    return path
+
+def _stop_run_log():
+    if console.log_file:
+        try: console.log_file.close()
+        except Exception: pass
+        console.log_file = None
+
+def _latest_run_log() -> Path | None:
+    if not LOG_DIR.exists(): return None
+    logs = sorted(LOG_DIR.glob("run-*.log"), key=lambda f: f.stat().st_mtime)
+    return logs[-1] if logs else None
 
 # Safety guard: a channel whose offset is abnormally far behind AND whose
 # backlog starts more than 7 days ago is treated as a regressed/corrupt
@@ -225,13 +275,28 @@ def _save_bot_token(token: str):
 def _delete_bot_token():
     BOT_TOKEN_FILE.unlink(missing_ok=True)
 
+def _channel_key(value: str) -> str:
+    """One canonical key per channel, however it was written:
+    @Name, Name, https://t.me/Name and t.me/@Name are the same channel.
+    Invite links (t.me/+...) keep their exact form."""
+    s = str(value).strip()
+    if "/+" in s:
+        return s
+    m = re.fullmatch(r"(?:https?://)?(?:t\.me|telegram\.me)/@?([A-Za-z0-9_]+)/?", s)
+    if m:
+        return "@" + m.group(1).lower()
+    if re.fullmatch(r"@?[A-Za-z0-9_]+", s):
+        return "@" + s.lstrip("@").lower()
+    return s
+
 def _load_channels() -> list[str]:
     if not CHANNELS_FILE.exists(): return []
     seen, out = set(), []
     for l in CHANNELS_FILE.read_text(encoding="utf-8").splitlines():
         c = l.strip()
-        if c and c not in seen:
-            seen.add(c); out.append(c)
+        key = _channel_key(c)
+        if c and key not in seen:
+            seen.add(key); out.append(c)
     return out
 
 def _save_channels(channels: list[str]):
@@ -278,7 +343,9 @@ def _load_offsets() -> dict[str, int]:
     for line in OFFSETS_FILE.read_text(encoding="utf-8").splitlines():
         if "=" not in line: continue
         k, v = line.split("=", 1)
-        try: off[k.strip()] = int(v.strip())
+        try:
+            key = _channel_key(k)
+            off[key] = max(off.get(key, 0), int(v.strip()))
         except ValueError: continue
     return off
 
@@ -287,7 +354,8 @@ def _save_offsets(off: dict[str, int]):
     # a stale in-memory copy can never regress a channel.
     merged = _load_offsets()
     for k, v in off.items():
-        merged[k] = max(merged.get(k, 0), int(v))
+        key = _channel_key(k)
+        merged[key] = max(merged.get(key, 0), int(v))
     _atomic_write_text(OFFSETS_FILE, "\n".join(f"{k}={v}" for k, v in merged.items()))
 
 def _load_source_peers() -> dict[str, tuple[int, int]]:
@@ -796,7 +864,8 @@ def _merge_offsets_text(local_text: str, remote_text: str) -> str:
                 continue
             k, v = line.split("=", 1)
             try:
-                merged[k.strip()] = max(merged.get(k.strip(), 0), int(v.strip()))
+                key = _channel_key(k)
+                merged[key] = max(merged.get(key, 0), int(v.strip()))
             except ValueError:
                 continue
     return "\n".join(f"{k}={v}" for k, v in merged.items())
@@ -1188,7 +1257,7 @@ async def _run_collector_impl(target_override: str | None = None, dry_run: bool 
                 stats["errors"].append(f"{ch}: no messages / cannot read channel")
                 continue
             last_id = last_msg[0].id
-            offset_id = offsets.get(ch, 0) or offsets.get(str(entity.id), 0)
+            offset_id = offsets.get(_channel_key(ch), 0) or offsets.get(str(entity.id), 0)
             stats["ok_channels"] += 1
             last_processed_id = offset_id
             channel_failed = False
@@ -1282,7 +1351,7 @@ async def _run_collector_impl(target_override: str | None = None, dry_run: bool 
                                 console.print(f"  [yellow]protected message skipped: {msg.id}[/yellow]")
                                 last_processed_id = msg.id
                                 if advance_offsets and not dry_run:
-                                    offsets[ch] = max(offsets.get(ch, 0), last_processed_id)
+                                    offsets[_channel_key(ch)] = max(offsets.get(_channel_key(ch), 0), last_processed_id)
                                     _save_offsets(offsets)
                                 continue
                             stats["send_failures"] += 1
@@ -1302,7 +1371,7 @@ async def _run_collector_impl(target_override: str | None = None, dry_run: bool 
                             break
                 last_processed_id = msg.id
                 if advance_offsets and not dry_run:
-                    offsets[ch] = max(offsets.get(ch, 0), last_processed_id)
+                    offsets[_channel_key(ch)] = max(offsets.get(_channel_key(ch), 0), last_processed_id)
                     _save_offsets(offsets)
                 if max_send and (stats["sent"] + stats["would_send"]) >= max_send:
                     stats["capped"] = True
@@ -1312,7 +1381,7 @@ async def _run_collector_impl(target_override: str | None = None, dry_run: bool 
                     break
 
             if advance_offsets and not dry_run:
-                offsets[ch] = max(offsets.get(ch, 0), last_processed_id if channel_failed else last_id)
+                offsets[_channel_key(ch)] = max(offsets.get(_channel_key(ch), 0), last_processed_id if channel_failed else last_id)
                 _save_offsets(offsets)
             if stats["capped"]:
                 console.print(f"[yellow]Reached max-send cap ({max_send}); "
@@ -1386,6 +1455,7 @@ async def run_collector(target_override: str | None = None, dry_run: bool = Fals
         except ValueError:
             max_send = 0
     _clear_stop()
+    log_path = _start_run_log()
     console.print("[dim]To stop this run gracefully: press Enter (or q + Enter), "
                   "send /stop to the bot, or press Ctrl+C once.[/dim]")
     if sys.stdin and sys.stdin.isatty():
@@ -1420,6 +1490,8 @@ async def run_collector(target_override: str | None = None, dry_run: bool = Fals
                 state_chat=chat, limit_channels=limit_channels,
                 advance_offsets=advance_offsets, max_send=max_send)
     except Exception as e:
+        console.print(f"[red]Run failed: {e}[/red]")
+        _stop_run_log()
         if notify and not dry_run:
             partial = getattr(e, "stats", None)
             _notify_admins("❌ MCFTC run failed\n"
@@ -1427,7 +1499,8 @@ async def run_collector(target_override: str | None = None, dry_run: bool = Fals
                            f"target: {target_override or _load_target()}\n"
                            f"error: {e}"
                            + (f"\n\nPartial report:\n{_format_run_report(partial)}"
-                              if partial else ""))
+                              if partial else ""),
+                           document=log_path)
         raise
     finally:
         if _sigint_installed:
@@ -1442,8 +1515,10 @@ async def run_collector(target_override: str | None = None, dry_run: bool = Fals
                     pass
         _listener_active.clear()
         _clear_stop()
+    stats["log_file"] = str(log_path)
+    _stop_run_log()
     if notify and not dry_run:
-        _notify_admins(_format_run_report(stats))
+        _notify_admins(_format_run_report(stats), document=log_path)
     return stats
 
 
@@ -1476,6 +1551,31 @@ class BotAPI:
         for i in range(0, max(len(text), 1), 3900):
             self.call("sendMessage", {"chat_id": chat_id, "text": text[i:i + 3900],
                                       "disable_web_page_preview": True})
+    def send_document(self, chat_id, path, caption: str = ""):
+        path = Path(path)
+        boundary = "----mcftc" + uuid.uuid4().hex
+        body = io.BytesIO()
+        def field(name, value):
+            body.write(f"--{boundary}\r\nContent-Disposition: form-data; "
+                       f'name="{name}"\r\n\r\n{value}\r\n'.encode())
+        field("chat_id", str(chat_id))
+        if caption: field("caption", caption[:1024])
+        body.write(f"--{boundary}\r\nContent-Disposition: form-data; "
+                   f'name="document"; filename="{path.name}"\r\n'
+                   f"Content-Type: text/plain\r\n\r\n".encode())
+        body.write(path.read_bytes())
+        body.write(f"\r\n--{boundary}--\r\n".encode())
+        req = urllib.request.Request(
+            f"{self.base}/sendDocument", data=body.getvalue(),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"Bot API HTTP {e.code} on sendDocument") from e
+        if not payload.get("ok"):
+            raise RuntimeError(f"Bot API error on sendDocument: {payload.get('description', payload)}")
+        return payload.get("result")
 
 BOT_WELCOME = f"""👋 Welcome to MCFTC Manager!
 I am the remote control for your Music Collector script.
@@ -1502,6 +1602,7 @@ BOT_HELP = f"""MCFTC bot commands:
 /help - this help
 
 /status - program status and last run
+/log - send the latest full run log file
 /run test - test run on {TEST_TARGET} (nothing goes to the main channel)
 /run confirm - main run (sends to the main channel)
 /dryrun - check only, sends nothing
@@ -1530,6 +1631,9 @@ async def _bot_run_and_report(api: BotAPI, chat_id, **kwargs):
         stats = await run_collector(**kwargs)
         _bot_state["last_stats"] = stats; _bot_state["last_error"] = ""
         api.send(chat_id, _format_run_report(stats))
+        log_file = stats.get("log_file")
+        if log_file and Path(log_file).exists() and hasattr(api, "send_document"):
+            api.send_document(chat_id, log_file, caption="Full run log")
     except Exception as e:
         _bot_state["last_error"] = str(e)
         api.send(chat_id, f"❌ Run failed: {e}")
@@ -1634,6 +1738,12 @@ async def handle_bot_command(api: BotAPI, chat_id, user_id, text: str):
                  + ("last run:\n" + _format_run_report(_bot_state["last_stats"])
                     if _bot_state["last_stats"] else
                     f"last run: {_bot_state['last_error'] or '(none this session)'}"))
+    elif cmd == "/log":
+        log_file = _latest_run_log()
+        if log_file and hasattr(api, "send_document"):
+            api.send_document(chat_id, log_file, caption=f"Latest run log: {log_file.name}")
+        else:
+            api.send(chat_id, "No run log yet on this device/host.")
     elif cmd == "/run":
         if arg == "test":
             api.send(chat_id, f"▶️ Test run to {TEST_TARGET} started (offsets not consumed).")
@@ -1756,6 +1866,7 @@ async def run_bot(token: str | None = None):
         await asyncio.to_thread(api.call, "setMyCommands", {"commands": [
             {"command": c, "description": d} for c, d in [
                 ("start", "Welcome and guide"), ("status", "Config and last run"),
+                ("log", "Latest full run log"),
                 ("run", "test | confirm"),
                 ("dryrun", "Scan only"), ("stop", "Stop running collector"),
                 ("channels", "List source channels"),
@@ -1854,7 +1965,7 @@ def _format_run_report(stats: dict) -> str:
         lines.append("No problem channels. 🎵")
     return "\n".join(lines)
 
-def _notify_admins(text: str):
+def _notify_admins(text: str, document=None):
     """Send a report/alert to bot admins. No polling needed, so cron and
     manual runs can report too. Silently does nothing without token/admins."""
     token = get_bot_token()
@@ -1865,6 +1976,8 @@ def _notify_admins(text: str):
     for admin_id in admins:
         try:
             api.send(admin_id, text)
+            if document and Path(document).exists():
+                api.send_document(admin_id, document, caption="Full run log")
         except Exception as e:
             console.print(f"[yellow]Could not notify admin {admin_id}: {e}[/yellow]")
 
