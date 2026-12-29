@@ -356,6 +356,10 @@ def _save_offsets(off: dict[str, int]):
     for k, v in off.items():
         key = _channel_key(k)
         merged[key] = max(merged.get(key, 0), int(v))
+    channels = _load_channels()
+    if channels:
+        keep = {_channel_key(c) for c in channels}
+        merged = {k: v for k, v in merged.items() if k in keep}
     _atomic_write_text(OFFSETS_FILE, "\n".join(f"{k}={v}" for k, v in merged.items()))
 
 def _load_source_peers() -> dict[str, tuple[int, int]]:
